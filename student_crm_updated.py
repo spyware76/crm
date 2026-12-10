@@ -2,7 +2,6 @@ import os
 import re
 import secrets
 import io
-import hashlib
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
@@ -48,27 +47,6 @@ DATABASE_URL = get_database_url()
 
 STATUS_OPTIONS = ["Pending", "Interested", "Not Interested", "Confirm"]
 COURSE_OPTIONS = ["BBA", "BCA", "BCOM", "Other"]
-
-# =============================================================================
-# PASSWORD HASHING (Backward-Compatible with Legacy Plaintext)
-# =============================================================================
-def hash_password(plain_password):
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-    return f"pbkdf2_sha256${salt}${dk.hex()}"
-
-
-def verify_password(plain_password, stored_password):
-    stored = str(stored_password or "")
-    if stored.startswith("pbkdf2_sha256$"):
-        parts = stored.split("$")
-        if len(parts) != 3:
-            return False
-        _, salt, expected_hex = parts
-        dk = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-        return secrets.compare_digest(dk.hex(), expected_hex)
-    return secrets.compare_digest(stored, plain_password)
-
 
 # =============================================================================
 # STYLING
@@ -286,7 +264,7 @@ def init_db():
             VALUES(?,?,?,?,?,?)
         """, (
             "admin", "Head of Department", "Commerce & Computer Science",
-            hash_password("admin"), "HOD", now_ist_str()
+            "admin", "HOD", now_ist_str()
         ))
     conn.commit()
     return True
@@ -446,7 +424,7 @@ init_db()
 # =============================================================================
 for key, default in {
     "authenticated": False, "username": "", "full_name": "", "role": "",
-    "active_student_id": None,
+    "active_student_id": None, "show_staff_passwords": False,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -473,13 +451,7 @@ if not st.session_state.authenticated:
                     SELECT username,full_name,role,is_active,password FROM users
                     WHERE LOWER(username)=?
                 """, (username,)).fetchone()
-                if user and user[3] == 1 and verify_password(password, user[4]):
-                    if not str(user[4]).startswith("pbkdf2_sha256$"):
-                        conn.execute(
-                            "UPDATE users SET password=? WHERE username=?",
-                            (hash_password(password), user[0]),
-                        )
-                        conn.commit()
+                if user and user[3] == 1 and str(user[4]) == password:
                     token = create_session(user[0])
                     st.query_params["session"] = token
                     st.session_state.authenticated = True
@@ -527,7 +499,7 @@ with st.sidebar:
                     "SELECT password FROM users WHERE username=?",
                     (st.session_state.username,),
                 ).fetchone()
-                if not row or not verify_password(old_pwd, row[0]):
+                if not row or str(row[0]) != old_pwd:
                     st.error("Current password is incorrect.")
                 elif len(new_pwd) < 4:
                     st.error("New password must be at least 4 characters.")
@@ -536,9 +508,10 @@ with st.sidebar:
                 else:
                     conn.execute(
                         "UPDATE users SET password=? WHERE username=?",
-                        (hash_password(new_pwd), st.session_state.username),
+                        (new_pwd, st.session_state.username),
                     )
                     conn.commit()
+                    clear_data_cache()
                     st.success("Password updated!")
 
     if st.button("🔄 Refresh Data", use_container_width=True):
@@ -708,7 +681,6 @@ if st.session_state.role == "HOD":
         if faculty.empty:
             st.warning("Create at least one active Faculty profile first.")
         else:
-            # --- Live Faculty Workload Overview ---
             st.subheader("📊 Current Faculty Workload Balance")
             assigned_df = all_students[all_students.assigned_to.fillna("").str.strip() != ""]
             load_rows = []
@@ -744,12 +716,11 @@ if st.session_state.role == "HOD":
                 "↩️ Revoke / Transfer Assigned Students",
             ])
 
-            # --- TAB 1: FAIR LOAD-BALANCED DISTRIBUTION ---
             with tab_fair:
                 st.markdown(
-                    "**How Fair Balancing Works:** Instead of blind round-robin, students are assigned one-by-one "
-                    "to whichever selected faculty member currently has the **lowest Pending workload**, bringing all "
-                    "selected faculty to an equal call count."
+                    "**How Fair Balancing Works:** Students are assigned one-by-one to whichever selected "
+                    "faculty member currently has the **lowest Pending workload**, bringing all selected faculty "
+                    "to an equal call count."
                 )
                 if unassigned.empty:
                     st.success("All students are currently assigned.")
@@ -771,7 +742,6 @@ if st.session_state.role == "HOD":
                         if not selected_faculties:
                             st.error("Select at least one faculty member.")
                         else:
-                            # Track current pending count per selected faculty
                             pending_counts = {
                                 u: int(((assigned_df.assigned_to == u) & (assigned_df.status == "Pending")).sum())
                                 for u in selected_faculties
@@ -784,7 +754,6 @@ if st.session_state.role == "HOD":
                             now = now_ist_str()
                             updates = []
                             for sid in ids_to_assign:
-                                # Pick faculty with fewest pending calls (tie-break by total assigned)
                                 chosen = min(selected_faculties, key=lambda u: (pending_counts[u], total_counts[u]))
                                 updates.append((chosen, now, int(sid)))
                                 pending_counts[chosen] += 1
@@ -799,7 +768,6 @@ if st.session_state.role == "HOD":
                             st.success(f"Fairly balanced {len(updates)} students across {len(selected_faculties)} faculty members.")
                             st.rerun()
 
-            # --- TAB 2: FILTER & ASSIGN GROUP ---
             with tab_group:
                 if unassigned.empty:
                     st.success("All students are currently assigned.")
@@ -834,7 +802,6 @@ if st.session_state.role == "HOD":
                             st.success(f"Assigned {len(ids)} students.")
                             st.rerun()
 
-            # --- TAB 3: REVOKE / TRANSFER ASSIGNED STUDENTS ---
             with tab_revoke:
                 st.markdown(
                     "Pull back uncalled/pending or specific students from a faculty member to return them "
@@ -921,8 +888,8 @@ if st.session_state.role == "HOD":
                             st.rerun()
 
     elif menu == "👥 Manage Faculty Profiles":
-        header("👥 Manage Faculty Profiles", "Create staff accounts, reset passwords and manage access")
-        left, right = st.columns([1, 1.4])
+        header("👥 Manage Faculty Profiles", "Create staff accounts, view/reset passwords and manage or delete accounts")
+        left, right = st.columns([1, 1.5])
         with left:
             st.subheader("➕ Create Faculty Account")
             with st.form("create_faculty", clear_on_submit=True):
@@ -941,7 +908,7 @@ if st.session_state.role == "HOD":
                             conn.execute("""
                                 INSERT INTO users(username,full_name,department,password,role,created_at)
                                 VALUES(?,?,?,?, 'Faculty',?)
-                            """, (username, full_name.strip(), department.strip(), hash_password(password),
+                            """, (username, full_name.strip(), department.strip(), password,
                                   now_ist_str()))
                             conn.commit()
                             clear_data_cache()
@@ -964,43 +931,116 @@ if st.session_state.role == "HOD":
                             st.error("Enter a new password.")
                         else:
                             conn.execute("UPDATE users SET password=? WHERE username=?",
-                                         (hash_password(new_password), user_map[target_user]))
+                                         (new_password, user_map[target_user]))
                             conn.commit()
+                            clear_data_cache()
                             restore_session.clear()
                             st.success("Password updated.")
         with right:
-            st.subheader("📋 Staff Accounts")
+            h_col, eye_col = st.columns([3, 1.4])
+            with h_col:
+                st.subheader("📋 Staff Accounts")
+            with eye_col:
+                eye_label = "🙈 Hide Passwords" if st.session_state.show_staff_passwords else "👁️ Show Passwords"
+                if st.button(eye_label, key="toggle_pwd_eye", use_container_width=True):
+                    st.session_state.show_staff_passwords = not st.session_state.show_staff_passwords
+                    st.rerun()
+
             staff = cached_query(
-                "SELECT id,username,full_name,department,role,is_active,created_at FROM users ORDER BY id"
+                "SELECT id,username,full_name,department,password,role,is_active,created_at FROM users ORDER BY id"
             )
-            st.dataframe(staff, use_container_width=True, hide_index=True)
+            display_staff = staff.copy()
+            if not st.session_state.show_staff_passwords:
+                display_staff["password"] = display_staff["password"].apply(
+                    lambda p: "•" * max(len(str(p or "")), 6)
+                )
+            display_staff["status"] = display_staff["is_active"].apply(lambda x: "Active" if x else "Inactive")
+            st.dataframe(
+                display_staff[["id", "username", "full_name", "department", "password", "role", "status", "created_at"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+
             faculty_only = staff[staff.role == "Faculty"]
             if not faculty_only.empty:
-                toggle_map = {
-                    f"{r.full_name} ({r.username}) — {'Active' if r.is_active else 'Inactive'}":
-                    (r.username, int(r.is_active)) for r in faculty_only.itertuples()
-                }
-                choice = st.selectbox("Activate / Deactivate Faculty", list(toggle_map))
-                target, active = toggle_map[choice]
-                release_on_deactivate = st.checkbox(
-                    "Also revoke their Pending students back to Unassigned Pool upon deactivation",
-                    value=True,
-                ) if active else False
-                if st.button("Deactivate Account" if active else "Activate Account"):
-                    conn.execute("UPDATE users SET is_active=? WHERE username=?",
-                                 (0 if active else 1, target))
-                    if active == 1:
-                        conn.execute("DELETE FROM sessions WHERE username=?", (target,))
-                        if release_on_deactivate:
+                st.divider()
+                tab_status, tab_delete_fac = st.tabs([
+                    "🔄 Activate / Deactivate Faculty",
+                    "🗑️ Delete Faculty Account",
+                ])
+
+                with tab_status:
+                    toggle_map = {
+                        f"{r.full_name} ({r.username}) — {'Active' if r.is_active else 'Inactive'}":
+                        (r.username, int(r.is_active)) for r in faculty_only.itertuples()
+                    }
+                    choice = st.selectbox("Select Faculty Account", list(toggle_map), key="toggle_fac_sel")
+                    target, active = toggle_map[choice]
+                    release_on_deactivate = st.checkbox(
+                        "Also revoke their Pending students back to Unassigned Pool upon deactivation",
+                        value=True,
+                    ) if active else False
+                    if st.button("Deactivate Account" if active else "Activate Account"):
+                        conn.execute("UPDATE users SET is_active=? WHERE username=?",
+                                     (0 if active else 1, target))
+                        if active == 1:
+                            conn.execute("DELETE FROM sessions WHERE username=?", (target,))
+                            if release_on_deactivate:
+                                conn.execute(
+                                    "UPDATE students SET assigned_to=NULL,updated_at=? WHERE assigned_to=? AND status='Pending'",
+                                    (now_ist_str(), target),
+                                )
+                        conn.commit()
+                        clear_data_cache()
+                        restore_session.clear()
+                        st.success("Faculty account status updated.")
+                        st.rerun()
+
+                with tab_delete_fac:
+                    del_fac_map = {
+                        f"{r.full_name} ({r.username}) — {'Active' if r.is_active else 'Inactive'}":
+                        (r.username, r.full_name) for r in faculty_only.itertuples()
+                    }
+                    del_choice = st.selectbox("Select Faculty to Delete Permanently", list(del_fac_map), key="del_fac_sel")
+                    del_username, del_fullname = del_fac_map[del_choice]
+
+                    # Check how many students are currently assigned to this faculty
+                    assigned_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM students WHERE assigned_to=?",
+                        (del_username,),
+                    ).fetchone()[0]
+
+                    st.warning(
+                        f"You are about to permanently delete **{del_fullname}** (`{del_username}`). "
+                        f"They currently have **{assigned_cnt}** assigned student(s)."
+                    )
+                    unassign_before_del = st.checkbox(
+                        "Return their assigned students to the Unassigned Pool (recommended so leads aren't orphaned)",
+                        value=True,
+                        key="unassign_on_fac_del",
+                    )
+                    confirm_fac_del = st.checkbox(
+                        f"Yes, permanently delete faculty account '{del_username}'",
+                        key="confirm_fac_del_chk",
+                    )
+                    if st.button(
+                        "🗑️ Delete Faculty Permanently",
+                        type="primary",
+                        disabled=not confirm_fac_del,
+                    ):
+                        now = now_ist_str()
+                        if unassign_before_del:
                             conn.execute(
-                                "UPDATE students SET assigned_to=NULL,updated_at=? WHERE assigned_to=? AND status='Pending'",
-                                (now_ist_str(), target),
+                                "UPDATE students SET assigned_to=NULL,updated_at=? WHERE assigned_to=?",
+                                (now, del_username),
                             )
-                    conn.commit()
-                    clear_data_cache()
-                    restore_session.clear()
-                    st.success("Faculty account status updated.")
-                    st.rerun()
+                        conn.execute("DELETE FROM sessions WHERE username=?", (del_username,))
+                        conn.execute("DELETE FROM users WHERE username=? AND role='Faculty'", (del_username,))
+                        conn.commit()
+                        clear_data_cache()
+                        restore_session.clear()
+                        st.success(f"Faculty account '{del_fullname}' ({del_username}) has been permanently deleted.")
+                        st.rerun()
 
     elif menu == "🗂️ Master Student Database & Cleanup":
         header("🗂️ Master Student Database & Bulk Cleanup",
@@ -1044,7 +1084,6 @@ if st.session_state.role == "HOD":
                 "🔁 Reassign Filtered Students",
             ])
 
-            # --- TAB 1: SINGLE STUDENT EDIT / DELETE ---
             with tab_edit_single:
                 if view.empty:
                     st.info("No students match the current filter.")
@@ -1069,7 +1108,6 @@ if st.session_state.role == "HOD":
                             st.success("Student record deleted.")
                             st.rerun()
 
-            # --- TAB 2: BULK CLEANUP (NOT INTERESTED / FILTERED / SPECIFIC) ---
             with tab_bulk_clean:
                 st.markdown(
                     "Remove unwanted records (such as **Not Interested** leads or duplicate/invalid uploads) in bulk. "
@@ -1132,7 +1170,6 @@ if st.session_state.role == "HOD":
                         st.success(f"Permanently deleted {len(del_ids)} student record(s).")
                         st.rerun()
 
-            # --- TAB 3: REASSIGN FILTERED STUDENTS ---
             with tab_reassign:
                 active_faculty = cached_query(
                     "SELECT username,full_name FROM users WHERE role='Faculty' AND is_active=1"
