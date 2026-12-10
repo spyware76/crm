@@ -2,15 +2,16 @@ import os
 import re
 import secrets
 import io
-from datetime import date, datetime
-
+import hashlib
+from datetime import date, datetime, timedelta, timezone
+# V3 file
 import pandas as pd
 import psycopg2
 import psycopg2.errors
 import streamlit as st
 
 # =============================================================================
-# CONFIGURATION
+# CONFIGURATION & TIMEZONE (IST)
 # =============================================================================
 st.set_page_config(
     page_title="Student CRM",
@@ -18,6 +19,20 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist():
+    return datetime.now(IST)
+
+
+def today_ist_str():
+    return now_ist().strftime("%Y-%m-%d")
+
+
+def now_ist_str():
+    return now_ist().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def get_database_url():
@@ -33,6 +48,27 @@ DATABASE_URL = get_database_url()
 
 STATUS_OPTIONS = ["Pending", "Interested", "Not Interested", "Confirm"]
 COURSE_OPTIONS = ["BBA", "BCA", "BCOM", "Other"]
+
+# =============================================================================
+# PASSWORD HASHING (Backward-Compatible with Legacy Plaintext)
+# =============================================================================
+def hash_password(plain_password):
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"pbkdf2_sha256${salt}${dk.hex()}"
+
+
+def verify_password(plain_password, stored_password):
+    stored = str(stored_password or "")
+    if stored.startswith("pbkdf2_sha256$"):
+        parts = stored.split("$")
+        if len(parts) != 3:
+            return False
+        _, salt, expected_hex = parts
+        dk = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+        return secrets.compare_digest(dk.hex(), expected_hex)
+    return secrets.compare_digest(stored, plain_password)
+
 
 # =============================================================================
 # STYLING
@@ -146,7 +182,6 @@ class PgConnectionWrapper:
         self._conn.rollback()
 
     def close(self):
-        # Kept open intentionally so @st.cache_resource reuses the SSL session.
         pass
 
 
@@ -164,6 +199,9 @@ def get_connection():
         if raw_conn.closed != 0:
             _get_cached_raw_conn.clear()
             raw_conn = _get_cached_raw_conn()
+        # Reset any aborted transaction state left over from a previous failed query
+        if raw_conn.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
+            raw_conn.rollback()
         with raw_conn.cursor() as cur:
             cur.execute("SELECT 1")
     except Exception:
@@ -239,6 +277,10 @@ def init_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_date ON call_logs(call_date)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_faculty ON call_logs(faculty_username)")
 
+    # Clean up expired sessions older than 14 days
+    cutoff = (now_ist() - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+    cur.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
+
     cur.execute("SELECT COUNT(*) FROM users WHERE LOWER(username)='admin'")
     if cur.fetchone()[0] == 0:
         cur.execute("""
@@ -246,17 +288,27 @@ def init_db():
             VALUES(?,?,?,?,?,?)
         """, (
             "admin", "Head of Department", "Commerce & Computer Science",
-            "admin", "HOD", datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            hash_password("admin"), "HOD", now_ist_str()
         ))
     conn.commit()
     return True
 
 
 def clean_phone(value):
-    value = re.sub(r"[^\d+]", "", str(value or "").strip())
-    if value.count("+") > 1:
-        value = value.replace("+", "")
-    return value
+    raw = str(value or "").strip()
+    # Handle Excel float artifacts like '9876543210.0'
+    if re.fullmatch(r"\d+\.0+", raw):
+        raw = raw.split(".")[0]
+    digits = re.sub(r"[^\d+]", "", raw)
+    if digits.count("+") > 1:
+        digits = digits.replace("+", "")
+    # Normalize 10-digit Indian numbers or +91 prefixes consistently for duplicate detection
+    only_nums = re.sub(r"\D", "", digits)
+    if len(only_nums) == 12 and only_nums.startswith("91"):
+        return "+91" + only_nums[2:]
+    if len(only_nums) == 10:
+        return only_nums
+    return digits
 
 
 def tel_href(phone):
@@ -268,7 +320,7 @@ def create_session(username):
     conn = get_connection()
     conn.execute(
         "INSERT INTO sessions(token,username,created_at) VALUES(?,?,?)",
-        (token, username, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        (token, username, now_ist_str()),
     )
     conn.commit()
     return token
@@ -301,7 +353,7 @@ def logout():
 
 def save_student(student_id, values, assigned_to=None):
     conn = get_connection()
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = now_ist_str()
     if student_id is None:
         conn.execute("""
             INSERT INTO students
@@ -320,7 +372,7 @@ def save_student(student_id, values, assigned_to=None):
 
 
 def student_form(prefix, existing=None, assigned_to=None):
-    """Reusable add/edit form. Returns True after a successful save."""
+    """Reusable add/edit form with duplicate warning. Returns True after a successful save."""
     existing = existing or {}
     is_edit = existing.get("id") is not None
     with st.form(f"{prefix}_{'edit' if is_edit else 'add'}", clear_on_submit=not is_edit):
@@ -347,18 +399,31 @@ def student_form(prefix, existing=None, assigned_to=None):
             if not name.strip():
                 st.error("Student name is required.")
                 return False
-            if len(re.sub(r"\D", "", phone_clean)) < 7:
-                st.error("Please enter a valid phone number (at least 7 digits).")
+            if len(re.sub(r"\D", "", phone_clean)) < 10:
+                st.error("Please enter a valid phone number (at least 10 digits).")
                 return False
+
+            # Prevent duplicate entries by phone number when adding new students
+            if not is_edit:
+                conn = get_connection()
+                dup = conn.execute(
+                    "SELECT id, student_name FROM students WHERE phone_number=?",
+                    (phone_clean,),
+                ).fetchone()
+                if dup:
+                    st.error(f"A student with this phone number already exists: #{dup[0]} — {dup[1]}.")
+                    return False
+
             values = (
-                name.strip(), phone_clean, caste.strip(), college.strip(),
-                course, email.strip(), address.strip()
+                name.strip(), phone_clean, caste.strip() or "Not Specified",
+                college.strip() or "Not Specified", course, email.strip(), address.strip()
             )
             try:
                 save_student(existing.get("id") if is_edit else None, values, assigned_to)
                 st.success("Student information updated." if is_edit else "New student added successfully.")
                 return True
             except Exception as exc:
+                get_connection().rollback()
                 st.error(f"Could not save student: {exc}")
     return False
 
@@ -413,7 +478,14 @@ if not st.session_state.authenticated:
                     SELECT username,full_name,role,is_active,password FROM users
                     WHERE LOWER(username)=?
                 """, (username,)).fetchone()
-                if user and user[3] == 1 and str(user[4]) == password:
+                if user and user[3] == 1 and verify_password(password, user[4]):
+                    # Automatically upgrade legacy plaintext password to salted PBKDF2 hash
+                    if not str(user[4]).startswith("pbkdf2_sha256$"):
+                        conn.execute(
+                            "UPDATE users SET password=? WHERE username=?",
+                            (hash_password(password), user[0]),
+                        )
+                        conn.commit()
                     token = create_session(user[0])
                     st.query_params["session"] = token
                     st.session_state.authenticated = True
@@ -427,7 +499,7 @@ if not st.session_state.authenticated:
     st.stop()
 
 # =============================================================================
-# NAVIGATION
+# NAVIGATION & SELF-SERVICE PASSWORD CHANGE
 # =============================================================================
 with st.sidebar:
     st.markdown(f"### 👤 {st.session_state.full_name}")
@@ -450,6 +522,31 @@ with st.sidebar:
             "🕒 My Daily Call Log",
         ])
     st.divider()
+    with st.expander("🔑 Change My Password"):
+        with st.form("self_change_pwd", clear_on_submit=True):
+            old_pwd = st.text_input("Current Password", type="password")
+            new_pwd = st.text_input("New Password", type="password")
+            confirm_pwd = st.text_input("Confirm New Password", type="password")
+            if st.form_submit_button("Update My Password", use_container_width=True):
+                conn = get_connection()
+                row = conn.execute(
+                    "SELECT password FROM users WHERE username=?",
+                    (st.session_state.username,),
+                ).fetchone()
+                if not row or not verify_password(old_pwd, row[0]):
+                    st.error("Current password is incorrect.")
+                elif len(new_pwd) < 4:
+                    st.error("New password must be at least 4 characters.")
+                elif new_pwd != confirm_pwd:
+                    st.error("New passwords do not match.")
+                else:
+                    conn.execute(
+                        "UPDATE users SET password=? WHERE username=?",
+                        (hash_password(new_pwd), st.session_state.username),
+                    )
+                    conn.commit()
+                    st.success("Password updated!")
+
     if st.button("🔄 Refresh Data", use_container_width=True):
         clear_data_cache()
         st.rerun()
@@ -472,7 +569,7 @@ if st.session_state.role == "HOD":
         if students.empty:
             st.info("No student records yet. Add students or upload a CSV sheet.")
         else:
-            today = date.today().strftime("%Y-%m-%d")
+            today = today_ist_str()
             m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("Total Students", len(students))
             m2.metric("Calls Today", int((logs.call_date == today).sum()) if not logs.empty else 0)
@@ -498,7 +595,7 @@ if st.session_state.role == "HOD":
             st.divider()
             st.subheader("📅 Daily Faculty Call Activity & Remarks")
             f1, f2 = st.columns(2)
-            selected_date = f1.date_input("Select Activity Date", value=date.today())
+            selected_date = f1.date_input("Select Activity Date", value=now_ist().date())
             faculty_options = ["All Faculties"] + faculties.username.tolist()
             selected_faculty = f2.selectbox("Filter by Faculty", faculty_options)
             if not logs.empty:
@@ -514,7 +611,7 @@ if st.session_state.role == "HOD":
                 st.info("No call activity recorded yet.")
 
     elif menu == "📤 Upload Master Student Sheet":
-        header("📤 Upload Master Student Data", "Import student CSV files with duplicate checks")
+        header("📤 Upload Master Student Data", "Import student CSV or Excel files with duplicate checks")
         sample = pd.DataFrame({
             "student_name": ["Aarav Sharma", "Sneha Patil"],
             "phone_number": ["9876543210", "9123456780"],
@@ -522,50 +619,57 @@ if st.session_state.role == "HOD":
             "previous_college": ["ABC Junior College", "XYZ College"],
             "course_interest": ["BCA", "BBA"],
             "email": ["aarav@example.com", "sneha@example.com"],
-            "address": ["Dhule", "Dhule"],
+            "address": ["Latur", "Latur"],
         })
         st.download_button("📥 Download Sample CSV Template",
                            sample.to_csv(index=False).encode("utf-8"),
                            "student_master_template.csv", "text/csv")
-        uploaded = st.file_uploader("Upload Student CSV", type=["csv"])
+        uploaded = st.file_uploader("Upload Student File (CSV or Excel)", type=["csv", "xlsx", "xls"])
         if uploaded:
             try:
-                df = pd.read_csv(uploaded, dtype=str).fillna("")
+                if uploaded.name.lower().endswith((".xlsx", ".xls")):
+                    df = pd.read_excel(uploaded, dtype=str).fillna("")
+                else:
+                    try:
+                        df = pd.read_csv(uploaded, dtype=str, encoding="utf-8-sig").fillna("")
+                    except UnicodeDecodeError:
+                        uploaded.seek(0)
+                        df = pd.read_csv(uploaded, dtype=str, encoding="latin1").fillna("")
+
                 df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
                 if not {"student_name", "phone_number"}.issubset(df.columns):
-                    st.error("CSV must include student_name and phone_number columns.")
+                    st.error("File must include `student_name` and `phone_number` columns.")
                 else:
-                    skip_duplicates = st.checkbox("Skip duplicate name + phone records", value=True)
+                    skip_duplicates = st.checkbox("Skip duplicate phone numbers", value=True)
                     st.write(f"Preview: {len(df)} rows")
                     st.dataframe(df.head(10), use_container_width=True, hide_index=True)
                     if st.button("✅ Import Students", type="primary"):
-                        existing = set()
+                        existing_phones = set()
                         if skip_duplicates:
-                            existing = {
-                                (str(a).strip().lower(), clean_phone(b))
-                                for a, b in conn.execute("SELECT student_name,phone_number FROM students").fetchall()
+                            existing_phones = {
+                                clean_phone(b)
+                                for (b,) in conn.execute("SELECT phone_number FROM students").fetchall()
                             }
                         inserted = skipped = 0
-                        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        now = now_ist_str()
                         rows_to_insert = []
                         for _, row in df.iterrows():
                             name = str(row.get("student_name", "")).strip()
                             phone = clean_phone(row.get("phone_number", ""))
-                            if not name or len(re.sub(r"\D", "", phone)) < 7:
+                            if not name or len(re.sub(r"\D", "", phone)) < 10:
                                 skipped += 1
                                 continue
-                            key = (name.lower(), phone)
-                            if skip_duplicates and key in existing:
+                            if skip_duplicates and phone in existing_phones:
                                 skipped += 1
                                 continue
                             course = str(row.get("course_interest", "Other")).strip().upper() or "OTHER"
                             course = course if course in COURSE_OPTIONS[:3] else ("Other" if course == "OTHER" else f"Other ({course})")
                             rows_to_insert.append((
-                                name, phone, row.get("caste", "Not Specified") or "Not Specified",
-                                row.get("previous_college", "Not Specified") or "Not Specified",
-                                course, row.get("email", ""), row.get("address", ""), now
+                                name, phone, str(row.get("caste", "")).strip() or "Not Specified",
+                                str(row.get("previous_college", "")).strip() or "Not Specified",
+                                course, str(row.get("email", "")).strip(), str(row.get("address", "")).strip(), now
                             ))
-                            existing.add(key)
+                            existing_phones.add(phone)
                             inserted += 1
                         if rows_to_insert:
                             conn.executemany("""
@@ -578,7 +682,7 @@ if st.session_state.role == "HOD":
                         st.success(f"Imported {inserted} students; skipped {skipped} invalid/duplicate rows.")
             except Exception as exc:
                 conn.rollback()
-                st.error(f"CSV import failed: {exc}")
+                st.error(f"File import failed: {exc}")
 
     elif menu == "➕ Add / Edit Students":
         header("➕ Add or Edit Student Information",
@@ -634,7 +738,7 @@ if st.session_state.role == "HOD":
                     limit = st.number_input("Number of students", 1, len(view), len(view))
                     if st.button("✅ Assign Selected Group", type="primary"):
                         ids = view.id.head(int(limit)).tolist()
-                        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        now = now_ist_str()
                         conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
                                          [(faculty_map[target], now, int(i)) for i in ids])
                         conn.commit()
@@ -652,7 +756,7 @@ if st.session_state.role == "HOD":
                     if not selected_faculties:
                         st.error("Select at least one faculty.")
                     else:
-                        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        now = now_ist_str()
                         ids = unassigned.id.tolist()
                         conn.executemany(
                             "UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
@@ -678,13 +782,15 @@ if st.session_state.role == "HOD":
                 if create:
                     if not full_name.strip() or not username or not password:
                         st.error("Name, username and password are required.")
+                    elif not re.fullmatch(r"[a-z0-9_.-]+", username):
+                        st.error("Username can only contain lowercase letters, numbers, dots, hyphens, or underscores.")
                     else:
                         try:
                             conn.execute("""
                                 INSERT INTO users(username,full_name,department,password,role,created_at)
                                 VALUES(?,?,?,?, 'Faculty',?)
-                            """, (username, full_name.strip(), department.strip(), password,
-                                  datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                            """, (username, full_name.strip(), department.strip(), hash_password(password),
+                                  now_ist_str()))
                             conn.commit()
                             clear_data_cache()
                             st.success("Faculty account created.")
@@ -706,14 +812,14 @@ if st.session_state.role == "HOD":
                             st.error("Enter a new password.")
                         else:
                             conn.execute("UPDATE users SET password=? WHERE username=?",
-                                         (new_password, user_map[target_user]))
+                                         (hash_password(new_password), user_map[target_user]))
                             conn.commit()
                             restore_session.clear()
                             st.success("Password updated.")
         with right:
             st.subheader("📋 Staff Accounts")
             staff = cached_query(
-                "SELECT id,username,full_name,department,role,is_active,created_at FROM users"
+                "SELECT id,username,full_name,department,role,is_active,created_at FROM users ORDER BY id"
             )
             st.dataframe(staff, use_container_width=True, hide_index=True)
             faculty_only = staff[staff.role == "Faculty"]
@@ -727,6 +833,8 @@ if st.session_state.role == "HOD":
                 if st.button("Deactivate Account" if active else "Activate Account"):
                     conn.execute("UPDATE users SET is_active=? WHERE username=?",
                                  (0 if active else 1, target))
+                    if active == 1:
+                        conn.execute("DELETE FROM sessions WHERE username=?", (target,))
                     conn.commit()
                     clear_data_cache()
                     restore_session.clear()
@@ -734,7 +842,7 @@ if st.session_state.role == "HOD":
                     st.rerun()
 
     elif menu == "🗂️ Master Student Database":
-        header("🗂️ Master Student Database", "Search, filter, edit and export the complete student list")
+        header("🗂️ Master Student Database", "Search, filter, edit, delete and export the complete student list")
         df = cached_query("""
             SELECT s.*,u.full_name AS faculty_name
             FROM students s LEFT JOIN users u ON s.assigned_to=u.username
@@ -762,17 +870,30 @@ if st.session_state.role == "HOD":
             elif faculty_filter != "All": view = view[view.faculty_name == faculty_filter]
             st.download_button("📥 Export Current View to CSV",
                                view.to_csv(index=False).encode("utf-8"),
-                               f"student_database_{date.today()}.csv", "text/csv")
+                               f"student_database_{today_ist_str()}.csv", "text/csv")
             st.dataframe(view, use_container_width=True, hide_index=True)
-            st.subheader("✏️ Edit Student")
+
             if not view.empty:
                 edit_options = {f"#{r.id} — {r.student_name} ({r.phone_number})": r.id
                                 for r in view.itertuples()}
-                selected_label = st.selectbox("Select a student to edit", list(edit_options))
-                selected_row = df[df.id == edit_options[selected_label]].iloc[0].to_dict()
-                with st.expander("Open student editor"):
+                selected_label = st.selectbox("Select a student to edit or delete", list(edit_options))
+                selected_id = edit_options[selected_label]
+                selected_row = df[df.id == selected_id].iloc[0].to_dict()
+
+                with st.expander("✏️ Edit Selected Student"):
                     if student_form("master_edit_student", selected_row):
                         st.rerun()
+
+                with st.expander("🗑️ Delete Selected Student"):
+                    st.warning(f"This will permanently delete **{selected_row['student_name']}** and all their call logs.")
+                    confirm_del = st.checkbox("Yes, permanently delete this student record", key=f"del_chk_{selected_id}")
+                    if st.button("Delete Student Permanently", type="primary", disabled=not confirm_del):
+                        conn.execute("DELETE FROM students WHERE id=?", (int(selected_id),))
+                        conn.commit()
+                        clear_data_cache()
+                        st.success("Student record deleted.")
+                        st.rerun()
+
             st.subheader("🔁 Reassign Students")
             active_faculty = cached_query(
                 "SELECT username,full_name FROM users WHERE role='Faculty' AND is_active=1"
@@ -785,7 +906,7 @@ if st.session_state.role == "HOD":
                 if view.empty:
                     st.warning("No filtered students to reassign.")
                 else:
-                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    now = now_ist_str()
                     conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
                                      [(reassignment[target_label], now, int(i)) for i in view.id])
                     conn.commit()
@@ -844,41 +965,44 @@ if st.session_state.role == "HOD":
             st.metric("Matching Students", len(filtered))
             st.dataframe(filtered, use_container_width=True, hide_index=True)
             st.subheader("Download Excel Reports")
-            status_summary = filtered.groupby("status", dropna=False).size().rename("Student Count").reset_index()
-            course_summary = filtered.groupby("course_interest", dropna=False).size().rename("Student Count").reset_index()
-            faculty_summary = filtered.groupby(["faculty_name", "status"], dropna=False).size().rename("Student Count").reset_index()
-            course_status = pd.crosstab(filtered.course_interest, filtered.status).reset_index()
-            if not logs.empty:
-                log_report = logs.copy()
-                valid_ids = set(filtered.id.tolist())
-                log_report = log_report[log_report.student_id.isin(valid_ids)]
+            if filtered.empty:
+                st.warning("No matching students for the selected filters.")
             else:
-                log_report = pd.DataFrame(columns=[
-                    "id", "student_id", "student_name", "faculty_username", "faculty_name",
-                    "status", "remark", "call_date", "timestamp"
-                ])
-            workbook = export_excel({
-                "Filtered Students": filtered,
-                "Status Summary": status_summary,
-                "Course Summary": course_summary,
-                "Faculty Status": faculty_summary,
-                "Course vs Status": course_status,
-                "Call Activity": log_report,
-            })
-            st.download_button(
-                "📥 Download Complete Excel Report (.xlsx)",
-                workbook,
-                f"CRM_Report_{date.today()}.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-                use_container_width=True,
-            )
-            st.download_button(
-                "📄 Download Filtered Student List (CSV)",
-                filtered.to_csv(index=False).encode("utf-8"),
-                f"Filtered_Students_{date.today()}.csv", "text/csv",
-            )
-            st.caption("The Excel workbook contains filtered student details, status totals, course totals, faculty-wise status, course-versus-status and related call activity. Use your browser's Print command to print the report preview.")
+                status_summary = filtered.groupby("status", dropna=False).size().rename("Student Count").reset_index()
+                course_summary = filtered.groupby("course_interest", dropna=False).size().rename("Student Count").reset_index()
+                faculty_summary = filtered.groupby(["faculty_name", "status"], dropna=False).size().rename("Student Count").reset_index()
+                course_status = pd.crosstab(filtered.course_interest, filtered.status).reset_index()
+                if not logs.empty:
+                    log_report = logs.copy()
+                    valid_ids = set(filtered.id.tolist())
+                    log_report = log_report[log_report.student_id.isin(valid_ids)]
+                else:
+                    log_report = pd.DataFrame(columns=[
+                        "id", "student_id", "student_name", "faculty_username", "faculty_name",
+                        "status", "remark", "call_date", "timestamp"
+                    ])
+                workbook = export_excel({
+                    "Filtered Students": filtered,
+                    "Status Summary": status_summary,
+                    "Course Summary": course_summary,
+                    "Faculty Status": faculty_summary,
+                    "Course vs Status": course_status,
+                    "Call Activity": log_report,
+                })
+                st.download_button(
+                    "📥 Download Complete Excel Report (.xlsx)",
+                    workbook,
+                    f"CRM_Report_{today_ist_str()}.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
+                st.download_button(
+                    "📄 Download Filtered Student List (CSV)",
+                    filtered.to_csv(index=False).encode("utf-8"),
+                    f"Filtered_Students_{today_ist_str()}.csv", "text/csv",
+                )
+                st.caption("The Excel workbook contains filtered student details, status totals, course totals, faculty-wise status, course-versus-status and related call activity. Use your browser's Print command to print the report preview.")
 
 # =============================================================================
 # FACULTY PAGES
@@ -966,8 +1090,8 @@ elif st.session_state.role == "Faculty":
                     st.warning("Please enter a short remark before saving this call outcome.")
                 else:
                     conn = get_connection()
-                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    today = date.today().strftime("%Y-%m-%d")
+                    now = now_ist_str()
+                    today = today_ist_str()
                     conn.execute("""
                         UPDATE students SET status=?,latest_remark=?,last_called_date=?,updated_at=?
                         WHERE id=? AND assigned_to=?
@@ -1020,10 +1144,10 @@ elif st.session_state.role == "Faculty":
         if logs.empty:
             st.info("You have not logged any calls yet.")
         else:
-            selected_date = st.date_input("Filter call date", value=date.today())
+            selected_date = st.date_input("Filter call date", value=now_ist().date())
             filtered = logs[logs.call_date == selected_date.strftime("%Y-%m-%d")]
             st.dataframe(filtered if not filtered.empty else logs,
                          use_container_width=True, hide_index=True)
             st.download_button("📥 Export My Call Log",
                                logs.to_csv(index=False).encode("utf-8"),
-                               f"My_Call_Log_{date.today()}.csv", "text/csv")
+                               f"My_Call_Log_{today_ist_str()}.csv", "text/csv")
