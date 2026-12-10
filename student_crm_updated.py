@@ -4,7 +4,7 @@ import secrets
 import io
 import hashlib
 from datetime import date, datetime, timedelta, timezone
-# V3 file
+
 import pandas as pd
 import psycopg2
 import psycopg2.errors
@@ -199,7 +199,6 @@ def get_connection():
         if raw_conn.closed != 0:
             _get_cached_raw_conn.clear()
             raw_conn = _get_cached_raw_conn()
-        # Reset any aborted transaction state left over from a previous failed query
         if raw_conn.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
             raw_conn.rollback()
         with raw_conn.cursor() as cur:
@@ -277,7 +276,6 @@ def init_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_date ON call_logs(call_date)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_faculty ON call_logs(faculty_username)")
 
-    # Clean up expired sessions older than 14 days
     cutoff = (now_ist() - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
     cur.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
 
@@ -296,13 +294,11 @@ def init_db():
 
 def clean_phone(value):
     raw = str(value or "").strip()
-    # Handle Excel float artifacts like '9876543210.0'
     if re.fullmatch(r"\d+\.0+", raw):
         raw = raw.split(".")[0]
     digits = re.sub(r"[^\d+]", "", raw)
     if digits.count("+") > 1:
         digits = digits.replace("+", "")
-    # Normalize 10-digit Indian numbers or +91 prefixes consistently for duplicate detection
     only_nums = re.sub(r"\D", "", digits)
     if len(only_nums) == 12 and only_nums.startswith("91"):
         return "+91" + only_nums[2:]
@@ -372,7 +368,7 @@ def save_student(student_id, values, assigned_to=None):
 
 
 def student_form(prefix, existing=None, assigned_to=None):
-    """Reusable add/edit form with duplicate warning. Returns True after a successful save."""
+    """Reusable add/edit form with duplicate check. Returns True after a successful save."""
     existing = existing or {}
     is_edit = existing.get("id") is not None
     with st.form(f"{prefix}_{'edit' if is_edit else 'add'}", clear_on_submit=not is_edit):
@@ -403,7 +399,6 @@ def student_form(prefix, existing=None, assigned_to=None):
                 st.error("Please enter a valid phone number (at least 10 digits).")
                 return False
 
-            # Prevent duplicate entries by phone number when adding new students
             if not is_edit:
                 conn = get_connection()
                 dup = conn.execute(
@@ -479,7 +474,6 @@ if not st.session_state.authenticated:
                     WHERE LOWER(username)=?
                 """, (username,)).fetchone()
                 if user and user[3] == 1 and verify_password(password, user[4]):
-                    # Automatically upgrade legacy plaintext password to salted PBKDF2 hash
                     if not str(user[4]).startswith("pbkdf2_sha256$"):
                         conn.execute(
                             "UPDATE users SET password=? WHERE username=?",
@@ -510,9 +504,9 @@ with st.sidebar:
             "📊 Meeting & Daily Activity Report",
             "📤 Upload Master Student Sheet",
             "➕ Add / Edit Students",
-            "🎯 Group & Assign Students",
+            "🎯 Assign, Revoke & Balance Workload",
             "👥 Manage Faculty Profiles",
-            "🗂️ Master Student Database",
+            "🗂️ Master Student Database & Cleanup",
             "📑 Reports & Excel Export",
         ])
     else:
@@ -703,70 +697,228 @@ if st.session_state.role == "HOD":
                 if student_form("admin_edit_student", selected):
                     st.rerun()
 
-    elif menu == "🎯 Group & Assign Students":
-        header("🎯 Group & Assign Students", "Assign unassigned students to active faculty")
+    elif menu == "🎯 Assign, Revoke & Balance Workload":
+        header("🎯 Fair Workload Assignment & Revocation",
+               "View live faculty loads, assign fairly, or revoke/transfer leads cleanly")
         faculty = cached_query(
-            "SELECT username,full_name FROM users WHERE role='Faculty' AND is_active=1"
+            "SELECT username,full_name FROM users WHERE role='Faculty' AND is_active=1 ORDER BY full_name"
         )
-        unassigned = cached_query(
-            "SELECT * FROM students WHERE assigned_to IS NULL OR TRIM(assigned_to)=''"
-        )
+        all_students = cached_query("SELECT * FROM students ORDER BY id ASC")
+
         if faculty.empty:
-            st.warning("Create an active Faculty profile first.")
-        elif unassigned.empty:
-            st.success("All students have been assigned.")
+            st.warning("Create at least one active Faculty profile first.")
         else:
-            st.metric("Unassigned Students", len(unassigned))
-            tab_group, tab_auto = st.tabs(["Filter and Assign", "Distribute Equally"])
-            with tab_group:
-                c1, c2, c3 = st.columns(3)
-                colleges = ["All"] + sorted(unassigned.previous_college.fillna("Not Specified").unique().tolist())
-                courses = ["All"] + sorted(unassigned.course_interest.fillna("Other").unique().tolist())
-                castes = ["All"] + sorted(unassigned.caste.fillna("Not Specified").unique().tolist())
-                college = c1.selectbox("Previous College", colleges)
-                course = c2.selectbox("Course", courses)
-                caste = c3.selectbox("Caste / Category", castes)
-                view = unassigned.copy()
-                if college != "All": view = view[view.previous_college == college]
-                if course != "All": view = view[view.course_interest == course]
-                if caste != "All": view = view[view.caste == caste]
-                st.dataframe(view[["id", "student_name", "phone_number", "course_interest", "caste"]],
-                             use_container_width=True, hide_index=True)
-                faculty_map = {f"{r.full_name} ({r.username})": r.username for r in faculty.itertuples()}
-                if not view.empty:
-                    target = st.selectbox("Assign to Faculty", list(faculty_map))
-                    limit = st.number_input("Number of students", 1, len(view), len(view))
-                    if st.button("✅ Assign Selected Group", type="primary"):
-                        ids = view.id.head(int(limit)).tolist()
-                        now = now_ist_str()
-                        conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
-                                         [(faculty_map[target], now, int(i)) for i in ids])
-                        conn.commit()
-                        clear_data_cache()
-                        st.success(f"Assigned {len(ids)} students.")
-                        st.rerun()
-            with tab_auto:
-                labels = {r.username: f"{r.full_name} ({r.username})" for r in faculty.itertuples()}
-                selected_faculties = st.multiselect(
-                    "Select faculty for round-robin distribution",
-                    faculty.username.tolist(), default=faculty.username.tolist(),
-                    format_func=lambda x: labels.get(x, x),
+            # --- Live Faculty Workload Overview ---
+            st.subheader("📊 Current Faculty Workload Balance")
+            assigned_df = all_students[all_students.assigned_to.fillna("").str.strip() != ""]
+            load_rows = []
+            for r in faculty.itertuples():
+                f_sub = assigned_df[assigned_df.assigned_to == r.username]
+                total_cnt = len(f_sub)
+                pend_cnt = int((f_sub.status == "Pending").sum())
+                done_cnt = total_cnt - pend_cnt
+                load_rows.append({
+                    "Faculty": f"{r.full_name} ({r.username})",
+                    "username": r.username,
+                    "Total Assigned": total_cnt,
+                    "Pending Calls": pend_cnt,
+                    "Completed Calls": done_cnt,
+                    "Interested / Confirm": int(f_sub.status.isin(["Interested", "Confirm"]).sum()),
+                })
+            load_df = pd.DataFrame(load_rows).sort_values(["Pending Calls", "Total Assigned"], ascending=[True, True])
+            st.dataframe(
+                load_df[["Faculty", "Total Assigned", "Pending Calls", "Completed Calls", "Interested / Confirm"]],
+                use_container_width=True, hide_index=True
+            )
+
+            unassigned = all_students[all_students.assigned_to.fillna("").str.strip() == ""]
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total Students", len(all_students))
+            m2.metric("Assigned", len(assigned_df))
+            m3.metric("Unassigned Pool", len(unassigned))
+
+            st.divider()
+            tab_fair, tab_group, tab_revoke = st.tabs([
+                "⚖️ Fair Load-Balanced Assign",
+                "🎯 Filter & Assign Group",
+                "↩️ Revoke / Transfer Assigned Students",
+            ])
+
+            # --- TAB 1: FAIR LOAD-BALANCED DISTRIBUTION ---
+            with tab_fair:
+                st.markdown(
+                    "**How Fair Balancing Works:** Instead of blind round-robin, students are assigned one-by-one "
+                    "to whichever selected faculty member currently has the **lowest Pending workload**, bringing all "
+                    "selected faculty to an equal call count."
                 )
-                if st.button("⚡ Distribute Equally", type="primary"):
-                    if not selected_faculties:
-                        st.error("Select at least one faculty.")
+                if unassigned.empty:
+                    st.success("All students are currently assigned.")
+                else:
+                    labels = {r.username: f"{r.full_name} ({r.username})" for r in faculty.itertuples()}
+                    selected_faculties = st.multiselect(
+                        "Select active faculty to balance",
+                        faculty.username.tolist(),
+                        default=faculty.username.tolist(),
+                        format_func=lambda x: labels.get(x, x),
+                        key="fair_fac_select",
+                    )
+                    max_assign = st.number_input(
+                        "How many unassigned students to distribute now?",
+                        min_value=1, max_value=len(unassigned), value=len(unassigned),
+                        key="fair_limit",
+                    )
+                    if st.button("⚖️ Balance & Assign Fairly", type="primary", use_container_width=True):
+                        if not selected_faculties:
+                            st.error("Select at least one faculty member.")
+                        else:
+                            # Track current pending count per selected faculty
+                            pending_counts = {
+                                u: int(((assigned_df.assigned_to == u) & (assigned_df.status == "Pending")).sum())
+                                for u in selected_faculties
+                            }
+                            total_counts = {
+                                u: int((assigned_df.assigned_to == u).sum())
+                                for u in selected_faculties
+                            }
+                            ids_to_assign = unassigned.id.head(int(max_assign)).tolist()
+                            now = now_ist_str()
+                            updates = []
+                            for sid in ids_to_assign:
+                                # Pick faculty with fewest pending calls (tie-break by total assigned)
+                                chosen = min(selected_faculties, key=lambda u: (pending_counts[u], total_counts[u]))
+                                updates.append((chosen, now, int(sid)))
+                                pending_counts[chosen] += 1
+                                total_counts[chosen] += 1
+
+                            conn.executemany(
+                                "UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
+                                updates,
+                            )
+                            conn.commit()
+                            clear_data_cache()
+                            st.success(f"Fairly balanced {len(updates)} students across {len(selected_faculties)} faculty members.")
+                            st.rerun()
+
+            # --- TAB 2: FILTER & ASSIGN GROUP ---
+            with tab_group:
+                if unassigned.empty:
+                    st.success("All students are currently assigned.")
+                else:
+                    c1, c2, c3 = st.columns(3)
+                    colleges = ["All"] + sorted(unassigned.previous_college.fillna("Not Specified").unique().tolist())
+                    courses = ["All"] + sorted(unassigned.course_interest.fillna("Other").unique().tolist())
+                    castes = ["All"] + sorted(unassigned.caste.fillna("Not Specified").unique().tolist())
+                    college = c1.selectbox("Previous College", colleges)
+                    course = c2.selectbox("Course", courses)
+                    caste = c3.selectbox("Caste / Category", castes)
+                    view = unassigned.copy()
+                    if college != "All": view = view[view.previous_college == college]
+                    if course != "All": view = view[view.course_interest == course]
+                    if caste != "All": view = view[view.caste == caste]
+                    st.dataframe(view[["id", "student_name", "phone_number", "course_interest", "caste", "previous_college"]],
+                                 use_container_width=True, hide_index=True)
+                    faculty_map = {
+                        f"{r.full_name} ({r.username}) — Pending: {int(((assigned_df.assigned_to == r.username) & (assigned_df.status == 'Pending')).sum())}": r.username
+                        for r in faculty.itertuples()
+                    }
+                    if not view.empty:
+                        target = st.selectbox("Assign to Faculty", list(faculty_map))
+                        limit = st.number_input("Number of students", 1, len(view), len(view))
+                        if st.button("✅ Assign Selected Group", type="primary"):
+                            ids = view.id.head(int(limit)).tolist()
+                            now = now_ist_str()
+                            conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
+                                             [(faculty_map[target], now, int(i)) for i in ids])
+                            conn.commit()
+                            clear_data_cache()
+                            st.success(f"Assigned {len(ids)} students.")
+                            st.rerun()
+
+            # --- TAB 3: REVOKE / TRANSFER ASSIGNED STUDENTS ---
+            with tab_revoke:
+                st.markdown(
+                    "Pull back uncalled/pending or specific students from a faculty member to return them "
+                    "to the **Unassigned Pool** or transfer them directly to another faculty member."
+                )
+                all_fac_users = cached_query("SELECT username,full_name,is_active FROM users WHERE role='Faculty'")
+                if assigned_df.empty:
+                    st.info("No students are currently assigned to any faculty member.")
+                else:
+                    fac_name_map = {
+                        r.username: f"{r.full_name} ({r.username}){'' if r.is_active else ' [Inactive]'}"
+                        for r in all_fac_users.itertuples()
+                    }
+                    assigned_usernames = sorted(assigned_df.assigned_to.unique().tolist())
+                    from_fac = st.selectbox(
+                        "1. Select Faculty to Revoke From",
+                        assigned_usernames,
+                        format_func=lambda u: fac_name_map.get(u, u),
+                    )
+                    fac_students = assigned_df[assigned_df.assigned_to == from_fac].copy()
+
+                    r1, r2 = st.columns(2)
+                    revoke_status_filter = r1.multiselect(
+                        "2. Filter by Call Status",
+                        STATUS_OPTIONS,
+                        default=["Pending"],
+                        help="By default only 'Pending' (uncalled) students are selected so completed work isn't disrupted.",
+                    )
+                    revoke_mode = r2.radio(
+                        "3. Selection Mode",
+                        ["Bulk by Count / Filter", "Pick Specific Students"],
+                        horizontal=True,
+                    )
+
+                    if revoke_status_filter:
+                        fac_students = fac_students[fac_students.status.isin(revoke_status_filter)]
+
+                    if fac_students.empty:
+                        st.info("No students match the selected status for this faculty.")
                     else:
-                        now = now_ist_str()
-                        ids = unassigned.id.tolist()
-                        conn.executemany(
-                            "UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
-                            [(selected_faculties[i % len(selected_faculties)], now, int(sid))
-                             for i, sid in enumerate(ids)],
-                        )
-                        conn.commit()
-                        clear_data_cache()
-                        st.success(f"Distributed {len(ids)} students across {len(selected_faculties)} faculty members.")
-                        st.rerun()
+                        if revoke_mode == "Pick Specific Students":
+                            student_choices = {
+                                f"#{r.id} — {r.student_name} ({r.phone_number}) [{r.status}]": int(r.id)
+                                for r in fac_students.itertuples()
+                            }
+                            picked_labels = st.multiselect(
+                                f"Select students to revoke ({len(fac_students)} matching)",
+                                list(student_choices.keys()),
+                            )
+                            selected_revoke_ids = [student_choices[lbl] for lbl in picked_labels]
+                        else:
+                            st.dataframe(
+                                fac_students[["id", "student_name", "phone_number", "course_interest", "status", "latest_remark"]],
+                                use_container_width=True, hide_index=True,
+                            )
+                            revoke_count = st.number_input(
+                                "How many students to revoke (from bottom/newest of list)?",
+                                min_value=1, max_value=len(fac_students), value=len(fac_students),
+                            )
+                            selected_revoke_ids = fac_students.id.tail(int(revoke_count)).astype(int).tolist()
+
+                        dest_options = {"↩️ Return to Unassigned Pool": None}
+                        for r in faculty.itertuples():
+                            if r.username != from_fac:
+                                dest_options[f"➡️ Transfer directly to {r.full_name} ({r.username})"] = r.username
+
+                        dest_choice = st.selectbox("4. Destination for Revoked Students", list(dest_options.keys()))
+
+                        if st.button(
+                            f"Confirm Action ({len(selected_revoke_ids)} students)",
+                            type="primary",
+                            disabled=len(selected_revoke_ids) == 0,
+                        ):
+                            now = now_ist_str()
+                            dest_user = dest_options[dest_choice]
+                            conn.executemany(
+                                "UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
+                                [(dest_user, now, int(sid)) for sid in selected_revoke_ids],
+                            )
+                            conn.commit()
+                            clear_data_cache()
+                            action_word = "returned to Unassigned Pool" if dest_user is None else f"transferred to {dest_user}"
+                            st.success(f"{len(selected_revoke_ids)} student(s) {action_word}.")
+                            st.rerun()
 
     elif menu == "👥 Manage Faculty Profiles":
         header("👥 Manage Faculty Profiles", "Create staff accounts, reset passwords and manage access")
@@ -830,19 +982,29 @@ if st.session_state.role == "HOD":
                 }
                 choice = st.selectbox("Activate / Deactivate Faculty", list(toggle_map))
                 target, active = toggle_map[choice]
+                release_on_deactivate = st.checkbox(
+                    "Also revoke their Pending students back to Unassigned Pool upon deactivation",
+                    value=True,
+                ) if active else False
                 if st.button("Deactivate Account" if active else "Activate Account"):
                     conn.execute("UPDATE users SET is_active=? WHERE username=?",
                                  (0 if active else 1, target))
                     if active == 1:
                         conn.execute("DELETE FROM sessions WHERE username=?", (target,))
+                        if release_on_deactivate:
+                            conn.execute(
+                                "UPDATE students SET assigned_to=NULL,updated_at=? WHERE assigned_to=? AND status='Pending'",
+                                (now_ist_str(), target),
+                            )
                     conn.commit()
                     clear_data_cache()
                     restore_session.clear()
                     st.success("Faculty account status updated.")
                     st.rerun()
 
-    elif menu == "🗂️ Master Student Database":
-        header("🗂️ Master Student Database", "Search, filter, edit, delete and export the complete student list")
+    elif menu == "🗂️ Master Student Database & Cleanup":
+        header("🗂️ Master Student Database & Bulk Cleanup",
+               "Search, filter, edit, reassign, or safely purge unwanted/Not Interested records")
         df = cached_query("""
             SELECT s.*,u.full_name AS faculty_name
             FROM students s LEFT JOIN users u ON s.assigned_to=u.username
@@ -868,51 +1030,128 @@ if st.session_state.role == "HOD":
             if status_filter != "All": view = view[view.status == status_filter]
             if faculty_filter == "Unassigned": view = view[view.assigned_to.fillna("").str.strip() == ""]
             elif faculty_filter != "All": view = view[view.faculty_name == faculty_filter]
-            st.download_button("📥 Export Current View to CSV",
+
+            st.caption(f"Showing **{len(view)}** of **{len(df)}** total student records")
+            st.download_button("📥 Export Current Filtered View to CSV",
                                view.to_csv(index=False).encode("utf-8"),
                                f"student_database_{today_ist_str()}.csv", "text/csv")
             st.dataframe(view, use_container_width=True, hide_index=True)
 
-            if not view.empty:
-                edit_options = {f"#{r.id} — {r.student_name} ({r.phone_number})": r.id
-                                for r in view.itertuples()}
-                selected_label = st.selectbox("Select a student to edit or delete", list(edit_options))
-                selected_id = edit_options[selected_label]
-                selected_row = df[df.id == selected_id].iloc[0].to_dict()
+            st.divider()
+            tab_edit_single, tab_bulk_clean, tab_reassign = st.tabs([
+                "✏️ Edit / Delete Single Student",
+                "🧹 Bulk Cleanup (Not Interested / Filtered)",
+                "🔁 Reassign Filtered Students",
+            ])
 
-                with st.expander("✏️ Edit Selected Student"):
-                    if student_form("master_edit_student", selected_row):
-                        st.rerun()
+            # --- TAB 1: SINGLE STUDENT EDIT / DELETE ---
+            with tab_edit_single:
+                if view.empty:
+                    st.info("No students match the current filter.")
+                else:
+                    edit_options = {f"#{r.id} — {r.student_name} ({r.phone_number}) [{r.status}]": r.id
+                                    for r in view.itertuples()}
+                    selected_label = st.selectbox("Select a student", list(edit_options))
+                    selected_id = edit_options[selected_label]
+                    selected_row = df[df.id == selected_id].iloc[0].to_dict()
 
-                with st.expander("🗑️ Delete Selected Student"):
-                    st.warning(f"This will permanently delete **{selected_row['student_name']}** and all their call logs.")
-                    confirm_del = st.checkbox("Yes, permanently delete this student record", key=f"del_chk_{selected_id}")
-                    if st.button("Delete Student Permanently", type="primary", disabled=not confirm_del):
-                        conn.execute("DELETE FROM students WHERE id=?", (int(selected_id),))
+                    with st.expander("✏️ Edit Student Details", expanded=True):
+                        if student_form("master_edit_student", selected_row):
+                            st.rerun()
+
+                    with st.expander("🗑️ Delete This Student"):
+                        st.warning(f"This will permanently delete **{selected_row['student_name']}** and their call logs.")
+                        confirm_del = st.checkbox("Yes, permanently delete this student", key=f"del_chk_{selected_id}")
+                        if st.button("Delete Student Permanently", type="primary", disabled=not confirm_del):
+                            conn.execute("DELETE FROM students WHERE id=?", (int(selected_id),))
+                            conn.commit()
+                            clear_data_cache()
+                            st.success("Student record deleted.")
+                            st.rerun()
+
+            # --- TAB 2: BULK CLEANUP (NOT INTERESTED / FILTERED / SPECIFIC) ---
+            with tab_bulk_clean:
+                st.markdown(
+                    "Remove unwanted records (such as **Not Interested** leads or duplicate/invalid uploads) in bulk. "
+                    "We recommend downloading a CSV backup before permanently deleting records."
+                )
+                cleanup_mode = st.radio(
+                    "Choose Cleanup Scope",
+                    [
+                        "All 'Not Interested' Students",
+                        "All Students Currently Matching Above Table Filters",
+                        "Pick Specific Students to Delete",
+                    ],
+                )
+
+                if cleanup_mode == "All 'Not Interested' Students":
+                    target_del_df = df[df.status == "Not Interested"].copy()
+                elif cleanup_mode == "All Students Currently Matching Above Table Filters":
+                    target_del_df = view.copy()
+                else:
+                    pick_map = {
+                        f"#{r.id} — {r.student_name} ({r.phone_number}) [{r.status}]": int(r.id)
+                        for r in view.itertuples()
+                    }
+                    picked_del_labels = st.multiselect(
+                        "Select specific students to delete",
+                        list(pick_map.keys()),
+                    )
+                    picked_del_ids = [pick_map[l] for l in picked_del_labels]
+                    target_del_df = df[df.id.isin(picked_del_ids)].copy()
+
+                if target_del_df.empty:
+                    st.info("No records selected for deletion under this scope.")
+                else:
+                    st.warning(f"**{len(target_del_df)} student record(s)** and their associated call logs will be permanently deleted.")
+                    st.dataframe(
+                        target_del_df[["id", "student_name", "phone_number", "course_interest", "status", "latest_remark"]],
+                        use_container_width=True, hide_index=True,
+                    )
+                    b1, b2 = st.columns(2)
+                    b1.download_button(
+                        "💾 Download Backup CSV Before Deleting",
+                        target_del_df.to_csv(index=False).encode("utf-8"),
+                        f"Deleted_Backup_{today_ist_str()}.csv",
+                        "text/csv",
+                        use_container_width=True,
+                    )
+                    confirm_bulk = st.checkbox(
+                        f"I confirm I want to permanently delete these {len(target_del_df)} student record(s).",
+                        key="confirm_bulk_delete_chk",
+                    )
+                    if st.button(
+                        f"🗑️ Permanently Delete {len(target_del_df)} Student(s)",
+                        type="primary",
+                        disabled=not confirm_bulk,
+                    ):
+                        del_ids = target_del_df.id.astype(int).tolist()
+                        conn.executemany("DELETE FROM students WHERE id=?", [(i,) for i in del_ids])
                         conn.commit()
                         clear_data_cache()
-                        st.success("Student record deleted.")
+                        st.success(f"Permanently deleted {len(del_ids)} student record(s).")
                         st.rerun()
 
-            st.subheader("🔁 Reassign Students")
-            active_faculty = cached_query(
-                "SELECT username,full_name FROM users WHERE role='Faculty' AND is_active=1"
-            )
-            reassignment = {"Unassign": None}
-            for r in active_faculty.itertuples():
-                reassignment[f"{r.full_name} ({r.username})"] = r.username
-            target_label = st.selectbox("New assignment for filtered students", list(reassignment))
-            if st.button("Apply Reassignment"):
-                if view.empty:
-                    st.warning("No filtered students to reassign.")
-                else:
-                    now = now_ist_str()
-                    conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
-                                     [(reassignment[target_label], now, int(i)) for i in view.id])
-                    conn.commit()
-                    clear_data_cache()
-                    st.success(f"Updated {len(view)} student assignments.")
-                    st.rerun()
+            # --- TAB 3: REASSIGN FILTERED STUDENTS ---
+            with tab_reassign:
+                active_faculty = cached_query(
+                    "SELECT username,full_name FROM users WHERE role='Faculty' AND is_active=1"
+                )
+                reassignment = {"Unassign (Return to Pool)": None}
+                for r in active_faculty.itertuples():
+                    reassignment[f"{r.full_name} ({r.username})"] = r.username
+                target_label = st.selectbox("New assignment for all filtered students above", list(reassignment))
+                if st.button("Apply Reassignment to Filtered List", type="primary"):
+                    if view.empty:
+                        st.warning("No filtered students to reassign.")
+                    else:
+                        now = now_ist_str()
+                        conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
+                                         [(reassignment[target_label], now, int(i)) for i in view.id])
+                        conn.commit()
+                        clear_data_cache()
+                        st.success(f"Updated {len(view)} student assignments.")
+                        st.rerun()
 
     elif menu == "📑 Reports & Excel Export":
         header("📑 Reports & Excel Export",
