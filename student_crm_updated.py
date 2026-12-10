@@ -461,7 +461,7 @@ if not st.session_state.authenticated:
                     st.error("This account is deactivated. Please contact the HOD.")
                 else:
                     st.error("Invalid username or password.")
-        st.caption("First-time default administrator login: admin / admin. Change this password after signing in.")
+        # st.caption("First-time default administrator login: admin / admin. Change this password after signing in.")
     st.stop()
 
 # =============================================================================
