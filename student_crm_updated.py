@@ -467,7 +467,7 @@ if not st.session_state.authenticated:
 if not st.session_state.authenticated:
     _, center, _ = st.columns([1, 1.4, 1])
     with center:
-        header("🎓 Student CRM", "Centralized student outreach, calling and admission activity tracker")
+        header("🎓 CRM", "Centralized student outreach, calling and admission activity tracker")
         with st.form("login_form"):
             username = st.text_input("Username").strip().lower()
             password = st.text_input("Password", type="password")
@@ -487,7 +487,7 @@ if not st.session_state.authenticated:
                     st.error("This account is deactivated. Please contact the HOD.")
                 else:
                     st.error("Invalid username or password.")
-        st.caption("First-time default administrator login: admin / admin. Change this password after signing in.")
+        # st.caption("First-time default administrator login: admin / admin. Change this password after signing in.")
     st.stop()
 
 # =============================================================================
@@ -550,7 +550,7 @@ with st.sidebar:
 # =============================================================================
 if st.session_state.role == "HOD":
     if menu == "📊 Meeting & Daily Activity Report":
-        header("📊 HOD Meeting & Faculty Performance Dashboard",
+        header("📊 Faculty Performance Dashboard",
                "Student status, daily remarks and faculty-wise activity")
         students = cached_query("SELECT * FROM students")
         logs = cached_query("SELECT * FROM call_logs")
