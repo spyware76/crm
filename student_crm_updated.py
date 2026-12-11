@@ -2,11 +2,14 @@ import os
 import re
 import secrets
 import io
+import time
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import psycopg2
 import psycopg2.errors
+import psycopg2.pool
 import streamlit as st
 
 # =============================================================================
@@ -109,88 +112,121 @@ def header(title, subtitle):
 
 
 # =============================================================================
-# PERSISTENT POSTGRESQL CONNECTION & CACHING
+# THREAD-SAFE CONNECTION POOL & AUTO-RETRY FOR NEON
 # =============================================================================
-class PgCursorWrapper:
-    def __init__(self, cur):
-        self._cur = cur
-
-    def execute(self, sql, params=()):
-        sql = sql.replace("?", "%s")
-        self._cur.execute(sql, params)
-        return self
-
-    def executemany(self, sql, seq_of_params):
-        sql = sql.replace("?", "%s")
-        self._cur.executemany(sql, seq_of_params)
-        return self
-
-    def fetchone(self):
-        return self._cur.fetchone()
-
-    def fetchall(self):
-        return self._cur.fetchall()
-
-    @property
-    def description(self):
-        return self._cur.description
-
-
-class PgConnectionWrapper:
-    def __init__(self, conn):
-        self._conn = conn
-
-    def cursor(self):
-        return PgCursorWrapper(self._conn.cursor())
-
-    def execute(self, sql, params=()):
-        cur = self.cursor()
-        cur.execute(sql, params)
-        return cur
-
-    def executemany(self, sql, seq_of_params):
-        cur = self.cursor()
-        cur.executemany(sql, seq_of_params)
-        return cur
-
-    def commit(self):
-        self._conn.commit()
-
-    def rollback(self):
-        self._conn.rollback()
-
-    def close(self):
-        pass
-
-
 @st.cache_resource
-def _get_cached_raw_conn():
+def get_pool():
     if not DATABASE_URL:
         st.error("DATABASE_URL is not set. Add it to Streamlit Secrets or Environment Variables.")
         st.stop()
-    return psycopg2.connect(DATABASE_URL, connect_timeout=10)
+    return psycopg2.pool.ThreadedConnectionPool(
+        minconn=1,
+        maxconn=15,
+        dsn=DATABASE_URL,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
 
 
-def get_connection():
-    raw_conn = _get_cached_raw_conn()
+@contextmanager
+def db_session():
+    """Checks out an isolated connection per user action and safely returns it."""
+    pool = get_pool()
+    raw_conn = None
+    for attempt in range(3):
+        try:
+            raw_conn = pool.getconn()
+            if raw_conn.closed != 0:
+                pool.putconn(raw_conn, close=True)
+                raw_conn = None
+                continue
+            if raw_conn.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
+                raw_conn.rollback()
+            with raw_conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            break
+        except (psycopg2.OperationalError, psycopg2.InterfaceError, psycopg2.pool.PoolError):
+            if raw_conn is not None:
+                try:
+                    pool.putconn(raw_conn, close=True)
+                except Exception:
+                    pass
+                raw_conn = None
+            if attempt == 2:
+                get_pool.clear()
+                pool = get_pool()
+                raw_conn = pool.getconn()
+            else:
+                time.sleep(0.4 * (attempt + 1))
+
     try:
-        if raw_conn.closed != 0:
-            _get_cached_raw_conn.clear()
-            raw_conn = _get_cached_raw_conn()
-        if raw_conn.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
-            raw_conn.rollback()
-        with raw_conn.cursor() as cur:
-            cur.execute("SELECT 1")
+        yield raw_conn
+        raw_conn.commit()
     except Exception:
-        _get_cached_raw_conn.clear()
-        raw_conn = _get_cached_raw_conn()
-    return PgConnectionWrapper(raw_conn)
+        try:
+            if raw_conn and raw_conn.closed == 0:
+                raw_conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        if raw_conn is not None:
+            try:
+                pool.putconn(raw_conn, close=(raw_conn.closed != 0))
+            except Exception:
+                pass
 
 
-@st.cache_data(ttl=45, show_spinner=False)
+def db_execute(sql, params=(), fetch=None):
+    """Thread-safe query helper with automatic Neon cold-start retry."""
+    pg_sql = sql.replace("?", "%s")
+    for attempt in range(3):
+        try:
+            with db_session() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(pg_sql, params)
+                    if fetch == "one":
+                        return cur.fetchone()
+                    if fetch == "all":
+                        return cur.fetchall()
+                    return None
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+
+
+def db_executemany(sql, seq_of_params):
+    """Thread-safe batch write helper with automatic retry."""
+    if not seq_of_params:
+        return
+    pg_sql = sql.replace("?", "%s")
+    for attempt in range(3):
+        try:
+            with db_session() as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(pg_sql, seq_of_params)
+            return
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def cached_query(sql, params=None):
-    conn = get_connection()
-    return pd.read_sql_query(sql, conn._conn, params=params)
+    pg_sql = sql.replace("?", "%s")
+    for attempt in range(3):
+        try:
+            with db_session() as conn:
+                return pd.read_sql_query(pg_sql, conn, params=params)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
 
 
 def clear_data_cache():
@@ -199,74 +235,73 @@ def clear_data_cache():
 
 @st.cache_resource
 def init_db():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id SERIAL PRIMARY KEY,
-            username TEXT UNIQUE NOT NULL,
-            full_name TEXT NOT NULL,
-            department TEXT,
-            password TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('HOD','Faculty')),
-            is_active INTEGER DEFAULT 1,
-            created_at TEXT
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS sessions (
-            token TEXT PRIMARY KEY,
-            username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-            created_at TEXT
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS students (
-            id SERIAL PRIMARY KEY,
-            student_name TEXT NOT NULL,
-            phone_number TEXT NOT NULL,
-            caste TEXT,
-            previous_college TEXT,
-            course_interest TEXT,
-            assigned_to TEXT,
-            status TEXT DEFAULT 'Pending',
-            latest_remark TEXT DEFAULT '',
-            last_called_date TEXT,
-            email TEXT,
-            address TEXT,
-            updated_at TEXT
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS call_logs (
-            id SERIAL PRIMARY KEY,
-            student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
-            student_name TEXT,
-            faculty_username TEXT,
-            faculty_name TEXT,
-            status TEXT,
-            remark TEXT,
-            call_date TEXT,
-            timestamp TEXT
-        )
-    """)
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_students_assigned ON students(assigned_to)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_date ON call_logs(call_date)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_faculty ON call_logs(faculty_username)")
+    with db_session() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    username TEXT UNIQUE NOT NULL,
+                    full_name TEXT NOT NULL,
+                    department TEXT,
+                    password TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('HOD','Faculty')),
+                    is_active INTEGER DEFAULT 1,
+                    created_at TEXT
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                    created_at TEXT
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS students (
+                    id SERIAL PRIMARY KEY,
+                    student_name TEXT NOT NULL,
+                    phone_number TEXT NOT NULL,
+                    caste TEXT,
+                    previous_college TEXT,
+                    course_interest TEXT,
+                    assigned_to TEXT,
+                    status TEXT DEFAULT 'Pending',
+                    latest_remark TEXT DEFAULT '',
+                    last_called_date TEXT,
+                    email TEXT,
+                    address TEXT,
+                    updated_at TEXT
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS call_logs (
+                    id SERIAL PRIMARY KEY,
+                    student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+                    student_name TEXT,
+                    faculty_username TEXT,
+                    faculty_name TEXT,
+                    status TEXT,
+                    remark TEXT,
+                    call_date TEXT,
+                    timestamp TEXT
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_students_assigned ON students(assigned_to)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_date ON call_logs(call_date)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_faculty ON call_logs(faculty_username)")
 
-    cutoff = (now_ist() - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
+            cutoff = (now_ist() - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+            cur.execute("DELETE FROM sessions WHERE created_at < %s", (cutoff,))
 
-    cur.execute("SELECT COUNT(*) FROM users WHERE LOWER(username)='admin'")
-    if cur.fetchone()[0] == 0:
-        cur.execute("""
-            INSERT INTO users(username,full_name,department,password,role,created_at)
-            VALUES(?,?,?,?,?,?)
-        """, (
-            "admin", "Head of Department", "Commerce & Computer Science",
-            "admin", "HOD", now_ist_str()
-        ))
-    conn.commit()
+            cur.execute("SELECT COUNT(*) FROM users WHERE LOWER(username)='admin'")
+            if cur.fetchone()[0] == 0:
+                cur.execute("""
+                    INSERT INTO users(username,full_name,department,password,role,created_at)
+                    VALUES(%s,%s,%s,%s,%s,%s)
+                """, (
+                    "admin", "Head of Department", "Commerce & Computer Science",
+                    "admin", "HOD", now_ist_str()
+                ))
     return True
 
 
@@ -291,12 +326,10 @@ def tel_href(phone):
 
 def create_session(username):
     token = secrets.token_urlsafe(32)
-    conn = get_connection()
-    conn.execute(
+    db_execute(
         "INSERT INTO sessions(token,username,created_at) VALUES(?,?,?)",
         (token, username, now_ist_str()),
     )
-    conn.commit()
     return token
 
 
@@ -304,20 +337,17 @@ def create_session(username):
 def restore_session(token):
     if not token:
         return None
-    conn = get_connection()
-    row = conn.execute("""
+    return db_execute("""
         SELECT u.username,u.full_name,u.role
         FROM sessions s JOIN users u ON s.username=u.username
         WHERE s.token=? AND u.is_active=1
-    """, (token,)).fetchone()
-    return row
+    """, (token,), fetch="one")
 
 
 def logout():
     token = str(st.query_params.get("session", ""))
-    conn = get_connection()
-    conn.execute("DELETE FROM sessions WHERE token=?", (token,))
-    conn.commit()
+    if token:
+        db_execute("DELETE FROM sessions WHERE token=?", (token,))
     restore_session.clear()
     st.query_params.clear()
     for key in ("authenticated", "username", "full_name", "role", "active_student_id"):
@@ -326,22 +356,20 @@ def logout():
 
 
 def save_student(student_id, values, assigned_to=None):
-    conn = get_connection()
     now = now_ist_str()
     if student_id is None:
-        conn.execute("""
+        db_execute("""
             INSERT INTO students
             (student_name,phone_number,caste,previous_college,course_interest,
              assigned_to,status,latest_remark,email,address,updated_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)
         """, (*values[:5], assigned_to, "Pending", "", values[5], values[6], now))
     else:
-        conn.execute("""
+        db_execute("""
             UPDATE students SET student_name=?,phone_number=?,caste=?,
             previous_college=?,course_interest=?,email=?,address=?,updated_at=?
             WHERE id=?
         """, (*values[:5], values[5], values[6], now, int(student_id)))
-    conn.commit()
     clear_data_cache()
 
 
@@ -378,11 +406,11 @@ def student_form(prefix, existing=None, assigned_to=None):
                 return False
 
             if not is_edit:
-                conn = get_connection()
-                dup = conn.execute(
+                dup = db_execute(
                     "SELECT id, student_name FROM students WHERE phone_number=?",
                     (phone_clean,),
-                ).fetchone()
+                    fetch="one",
+                )
                 if dup:
                     st.error(f"A student with this phone number already exists: #{dup[0]} — {dup[1]}.")
                     return False
@@ -396,7 +424,6 @@ def student_form(prefix, existing=None, assigned_to=None):
                 st.success("Student information updated." if is_edit else "New student added successfully.")
                 return True
             except Exception as exc:
-                get_connection().rollback()
                 st.error(f"Could not save student: {exc}")
     return False
 
@@ -446,11 +473,10 @@ if not st.session_state.authenticated:
             password = st.text_input("Password", type="password")
             submit = st.form_submit_button("Sign In", type="primary", use_container_width=True)
             if submit:
-                conn = get_connection()
-                user = conn.execute("""
+                user = db_execute("""
                     SELECT username,full_name,role,is_active,password FROM users
                     WHERE LOWER(username)=?
-                """, (username,)).fetchone()
+                """, (username,), fetch="one")
                 if user and user[3] == 1 and str(user[4]) == password:
                     token = create_session(user[0])
                     st.query_params["session"] = token
@@ -461,7 +487,7 @@ if not st.session_state.authenticated:
                     st.error("This account is deactivated. Please contact the HOD.")
                 else:
                     st.error("Invalid username or password.")
-        # st.caption("First-time default administrator login: admin / admin. Change this password after signing in.")
+        st.caption("First-time default administrator login: admin / admin. Change this password after signing in.")
     st.stop()
 
 # =============================================================================
@@ -494,11 +520,11 @@ with st.sidebar:
             new_pwd = st.text_input("New Password", type="password")
             confirm_pwd = st.text_input("Confirm New Password", type="password")
             if st.form_submit_button("Update My Password", use_container_width=True):
-                conn = get_connection()
-                row = conn.execute(
+                row = db_execute(
                     "SELECT password FROM users WHERE username=?",
                     (st.session_state.username,),
-                ).fetchone()
+                    fetch="one",
+                )
                 if not row or str(row[0]) != old_pwd:
                     st.error("Current password is incorrect.")
                 elif len(new_pwd) < 4:
@@ -506,11 +532,10 @@ with st.sidebar:
                 elif new_pwd != confirm_pwd:
                     st.error("New passwords do not match.")
                 else:
-                    conn.execute(
+                    db_execute(
                         "UPDATE users SET password=? WHERE username=?",
                         (new_pwd, st.session_state.username),
                     )
-                    conn.commit()
                     clear_data_cache()
                     st.success("Password updated!")
 
@@ -524,7 +549,6 @@ with st.sidebar:
 # HOD / ADMIN PAGES
 # =============================================================================
 if st.session_state.role == "HOD":
-    conn = get_connection()
     if menu == "📊 Meeting & Daily Activity Report":
         header("📊 HOD Meeting & Faculty Performance Dashboard",
                "Student status, daily remarks and faculty-wise activity")
@@ -613,10 +637,8 @@ if st.session_state.role == "HOD":
                     if st.button("✅ Import Students", type="primary"):
                         existing_phones = set()
                         if skip_duplicates:
-                            existing_phones = {
-                                clean_phone(b)
-                                for (b,) in conn.execute("SELECT phone_number FROM students").fetchall()
-                            }
+                            rows = db_execute("SELECT phone_number FROM students", fetch="all") or []
+                            existing_phones = {clean_phone(b) for (b,) in rows}
                         inserted = skipped = 0
                         now = now_ist_str()
                         rows_to_insert = []
@@ -639,16 +661,14 @@ if st.session_state.role == "HOD":
                             existing_phones.add(phone)
                             inserted += 1
                         if rows_to_insert:
-                            conn.executemany("""
+                            db_executemany("""
                                 INSERT INTO students(student_name,phone_number,caste,previous_college,
                                 course_interest,email,address,status,updated_at)
                                 VALUES(?,?,?,?,?,?,?,'Pending',?)
                             """, rows_to_insert)
-                        conn.commit()
                         clear_data_cache()
                         st.success(f"Imported {inserted} students; skipped {skipped} invalid/duplicate rows.")
             except Exception as exc:
-                conn.rollback()
                 st.error(f"File import failed: {exc}")
 
     elif menu == "➕ Add / Edit Students":
@@ -759,11 +779,10 @@ if st.session_state.role == "HOD":
                                 pending_counts[chosen] += 1
                                 total_counts[chosen] += 1
 
-                            conn.executemany(
+                            db_executemany(
                                 "UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
                                 updates,
                             )
-                            conn.commit()
                             clear_data_cache()
                             st.success(f"Fairly balanced {len(updates)} students across {len(selected_faculties)} faculty members.")
                             st.rerun()
@@ -795,9 +814,8 @@ if st.session_state.role == "HOD":
                         if st.button("✅ Assign Selected Group", type="primary"):
                             ids = view.id.head(int(limit)).tolist()
                             now = now_ist_str()
-                            conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
-                                             [(faculty_map[target], now, int(i)) for i in ids])
-                            conn.commit()
+                            db_executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
+                                           [(faculty_map[target], now, int(i)) for i in ids])
                             clear_data_cache()
                             st.success(f"Assigned {len(ids)} students.")
                             st.rerun()
@@ -877,11 +895,10 @@ if st.session_state.role == "HOD":
                         ):
                             now = now_ist_str()
                             dest_user = dest_options[dest_choice]
-                            conn.executemany(
+                            db_executemany(
                                 "UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
                                 [(dest_user, now, int(sid)) for sid in selected_revoke_ids],
                             )
-                            conn.commit()
                             clear_data_cache()
                             action_word = "returned to Unassigned Pool" if dest_user is None else f"transferred to {dest_user}"
                             st.success(f"{len(selected_revoke_ids)} student(s) {action_word}.")
@@ -905,17 +922,15 @@ if st.session_state.role == "HOD":
                         st.error("Username can only contain lowercase letters, numbers, dots, hyphens, or underscores.")
                     else:
                         try:
-                            conn.execute("""
+                            db_execute("""
                                 INSERT INTO users(username,full_name,department,password,role,created_at)
                                 VALUES(?,?,?,?, 'Faculty',?)
                             """, (username, full_name.strip(), department.strip(), password,
                                   now_ist_str()))
-                            conn.commit()
                             clear_data_cache()
                             st.success("Faculty account created.")
                             st.rerun()
                         except psycopg2.errors.UniqueViolation:
-                            conn.rollback()
                             st.error("That username already exists.")
             st.divider()
             st.subheader("🔑 Reset Password")
@@ -930,9 +945,8 @@ if st.session_state.role == "HOD":
                         if not new_password:
                             st.error("Enter a new password.")
                         else:
-                            conn.execute("UPDATE users SET password=? WHERE username=?",
-                                         (new_password, user_map[target_user]))
-                            conn.commit()
+                            db_execute("UPDATE users SET password=? WHERE username=?",
+                                       (new_password, user_map[target_user]))
                             clear_data_cache()
                             restore_session.clear()
                             st.success("Password updated.")
@@ -981,16 +995,15 @@ if st.session_state.role == "HOD":
                         value=True,
                     ) if active else False
                     if st.button("Deactivate Account" if active else "Activate Account"):
-                        conn.execute("UPDATE users SET is_active=? WHERE username=?",
-                                     (0 if active else 1, target))
+                        db_execute("UPDATE users SET is_active=? WHERE username=?",
+                                   (0 if active else 1, target))
                         if active == 1:
-                            conn.execute("DELETE FROM sessions WHERE username=?", (target,))
+                            db_execute("DELETE FROM sessions WHERE username=?", (target,))
                             if release_on_deactivate:
-                                conn.execute(
+                                db_execute(
                                     "UPDATE students SET assigned_to=NULL,updated_at=? WHERE assigned_to=? AND status='Pending'",
                                     (now_ist_str(), target),
                                 )
-                        conn.commit()
                         clear_data_cache()
                         restore_session.clear()
                         st.success("Faculty account status updated.")
@@ -1004,11 +1017,12 @@ if st.session_state.role == "HOD":
                     del_choice = st.selectbox("Select Faculty to Delete Permanently", list(del_fac_map), key="del_fac_sel")
                     del_username, del_fullname = del_fac_map[del_choice]
 
-                    # Check how many students are currently assigned to this faculty
-                    assigned_cnt = conn.execute(
+                    cnt_row = db_execute(
                         "SELECT COUNT(*) FROM students WHERE assigned_to=?",
                         (del_username,),
-                    ).fetchone()[0]
+                        fetch="one",
+                    )
+                    assigned_cnt = cnt_row[0] if cnt_row else 0
 
                     st.warning(
                         f"You are about to permanently delete **{del_fullname}** (`{del_username}`). "
@@ -1030,13 +1044,12 @@ if st.session_state.role == "HOD":
                     ):
                         now = now_ist_str()
                         if unassign_before_del:
-                            conn.execute(
+                            db_execute(
                                 "UPDATE students SET assigned_to=NULL,updated_at=? WHERE assigned_to=?",
                                 (now, del_username),
                             )
-                        conn.execute("DELETE FROM sessions WHERE username=?", (del_username,))
-                        conn.execute("DELETE FROM users WHERE username=? AND role='Faculty'", (del_username,))
-                        conn.commit()
+                        db_execute("DELETE FROM sessions WHERE username=?", (del_username,))
+                        db_execute("DELETE FROM users WHERE username=? AND role='Faculty'", (del_username,))
                         clear_data_cache()
                         restore_session.clear()
                         st.success(f"Faculty account '{del_fullname}' ({del_username}) has been permanently deleted.")
@@ -1102,8 +1115,7 @@ if st.session_state.role == "HOD":
                         st.warning(f"This will permanently delete **{selected_row['student_name']}** and their call logs.")
                         confirm_del = st.checkbox("Yes, permanently delete this student", key=f"del_chk_{selected_id}")
                         if st.button("Delete Student Permanently", type="primary", disabled=not confirm_del):
-                            conn.execute("DELETE FROM students WHERE id=?", (int(selected_id),))
-                            conn.commit()
+                            db_execute("DELETE FROM students WHERE id=?", (int(selected_id),))
                             clear_data_cache()
                             st.success("Student record deleted.")
                             st.rerun()
@@ -1164,8 +1176,7 @@ if st.session_state.role == "HOD":
                         disabled=not confirm_bulk,
                     ):
                         del_ids = target_del_df.id.astype(int).tolist()
-                        conn.executemany("DELETE FROM students WHERE id=?", [(i,) for i in del_ids])
-                        conn.commit()
+                        db_executemany("DELETE FROM students WHERE id=?", [(i,) for i in del_ids])
                         clear_data_cache()
                         st.success(f"Permanently deleted {len(del_ids)} student record(s).")
                         st.rerun()
@@ -1183,9 +1194,8 @@ if st.session_state.role == "HOD":
                         st.warning("No filtered students to reassign.")
                     else:
                         now = now_ist_str()
-                        conn.executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
-                                         [(reassignment[target_label], now, int(i)) for i in view.id])
-                        conn.commit()
+                        db_executemany("UPDATE students SET assigned_to=?,updated_at=? WHERE id=?",
+                                       [(reassignment[target_label], now, int(i)) for i in view.id])
                         clear_data_cache()
                         st.success(f"Updated {len(view)} student assignments.")
                         st.rerun()
@@ -1365,21 +1375,21 @@ elif st.session_state.role == "Faculty":
                 if new_status != "Pending" and not clean_remark:
                     st.warning("Please enter a short remark before saving this call outcome.")
                 else:
-                    conn = get_connection()
                     now = now_ist_str()
                     today = today_ist_str()
-                    conn.execute("""
-                        UPDATE students SET status=?,latest_remark=?,last_called_date=?,updated_at=?
-                        WHERE id=? AND assigned_to=?
-                    """, (new_status, clean_remark, today, now, int(selected_id), my_username))
-                    conn.execute("""
-                        INSERT INTO call_logs(student_id,student_name,faculty_username,faculty_name,
-                        status,remark,call_date,timestamp) VALUES(?,?,?,?,?,?,?,?)
-                    """, (
-                        int(selected_id), str(row.student_name), my_username,
-                        st.session_state.full_name, new_status, clean_remark, today, now
-                    ))
-                    conn.commit()
+                    with db_session() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("""
+                                UPDATE students SET status=%s,latest_remark=%s,last_called_date=%s,updated_at=%s
+                                WHERE id=%s AND assigned_to=%s
+                            """, (new_status, clean_remark, today, now, int(selected_id), my_username))
+                            cur.execute("""
+                                INSERT INTO call_logs(student_id,student_name,faculty_username,faculty_name,
+                                status,remark,call_date,timestamp) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+                            """, (
+                                int(selected_id), str(row.student_name), my_username,
+                                st.session_state.full_name, new_status, clean_remark, today, now
+                            ))
                     clear_data_cache()
                     st.success("Call status and activity saved.")
                     st.rerun(scope="fragment")
